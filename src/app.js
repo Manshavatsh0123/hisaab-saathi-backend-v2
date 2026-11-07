@@ -20,32 +20,41 @@ app.use(helmet());
 app.use(cookieParser());
 
 
-const allowedOrigins = (process.env.CLIENT_URLS || '')
-    .split(',')
-    .map((origin) => origin.trim().replace(/\/+$/, ''))
-    .filter(Boolean);
+const allowedOrigins = (
+  process.env.CLIENT_URLS || ""
+)
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
 
 app.use(
-    cors({
-        origin: [
-            "http://localhost:3000",
-            "https://jama-saathi.vercel.app",
-        ],
-        credentials: true,
-        methods: [
-            "GET",
-            "POST",
-            "PUT",
-            "PATCH",
-            "DELETE",
-            "OPTIONS",
-        ],
-        allowedHeaders: [
-            "Content-Type",
-            "Authorization",
-            "Accept",
-        ],
-    })
+  cors({
+    origin(origin, callback) {
+      // Allow requests without an Origin header,
+      // such as server-to-server requests.
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+
+      return callback(
+        new Error(`Origin not allowed by CORS: ${origin}`)
+      );
+    },
+    credentials: true,
+    methods: [
+      "GET",
+      "POST",
+      "PUT",
+      "PATCH",
+      "DELETE",
+      "OPTIONS",
+    ],
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+      "Accept",
+    ],
+  })
 );
 
 
