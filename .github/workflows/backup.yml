@@ -1,0 +1,137 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# HisaabSaathi — Daily Database Backup
+#
+# Runs every day at 02:00 IST (20:30 UTC).
+# Also available as a manual trigger from the Actions tab.
+#
+# What it does:
+#   1. Exports all application tables via scripts/backup.mjs (Node.js, no Docker)
+#   2. Encrypts the output with GPG symmetric encryption (passphrase in secret)
+#   3. Uploads the encrypted archive as a GitHub Actions artifact (30-day retention)
+#   4. Sends a failure alert email via GitHub's built-in failure notification
+#
+# Required GitHub Secrets (Settings → Secrets → Actions):
+#   SUPABASE_URL             — Supabase project URL
+#   SUPABASE_SECRET_KEY      — service_role key (bypasses RLS)
+#   BACKUP_GPG_PASSPHRASE    — strong passphrase for symmetric GPG encryption
+#
+# Optional (for Slack/email alerts):
+#   SLACK_WEBHOOK_URL        — Slack incoming webhook for failure alerts
+#
+# Recovery:
+#   1. Download the artifact from GitHub Actions → backup run → Artifacts
+#   2. Decrypt: gpg --batch --passphrase "$PASSPHRASE" --decrypt backup.tar.gz.gpg | tar -xz
+#   3. Create a new Supabase project
+#   4. Run supabase/migrations/ in order: npx supabase db push
+#   5. Run restore.sql: psql "$DB_URL" -f restore.sql
+#   6. Reset auth.users passwords via Supabase Auth dashboard (not in this backup)
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: Daily Database Backup
+
+on:
+  schedule:
+    # 20:30 UTC = 02:00 IST
+    - cron: "30 20 * * *"
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Reason for manual backup"
+        required: false
+        default: "Manual trigger"
+
+jobs:
+  backup:
+    name: Export & Encrypt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+      CLIENT_URLS: "https://placeholder.example.com"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --omit=dev
+
+      - name: Create .env for backup script
+        run: |
+          cat > .env << EOF
+          SUPABASE_URL=${SUPABASE_URL}
+          SUPABASE_SECRET_KEY=${SUPABASE_SECRET_KEY}
+          CLIENT_URLS=${CLIENT_URLS}
+          EOF
+
+      - name: Run backup
+        id: backup
+        run: |
+          node scripts/backup.mjs
+          DATE=$(node -e "process.stdout.write(new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata'}).format(new Date()))")
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "dir=backups/${DATE}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify manifest
+        run: |
+          DATE="${{ steps.backup.outputs.date }}"
+          node -e "
+            const m = JSON.parse(require('fs').readFileSync('backups/${DATE}/manifest.json'));
+            const total = Object.values(m.tables).reduce((s,t)=>s+t.rows,0);
+            console.log('Tables backed up:', Object.keys(m.tables).join(', '));
+            console.log('Total rows:', total);
+            if (total === 0) { console.error('ERROR: 0 rows — backup may be empty'); process.exit(1); }
+            console.log('Manifest OK');
+          "
+
+      - name: Create tar archive
+        run: |
+          DATE="${{ steps.backup.outputs.date }}"
+          tar -czf "backup-${DATE}.tar.gz" "backups/${DATE}/"
+          echo "Archive size: $(du -sh backup-${DATE}.tar.gz | cut -f1)"
+
+      - name: Encrypt with GPG
+        env:
+          GPG_PASSPHRASE: ${{ secrets.BACKUP_GPG_PASSPHRASE }}
+        run: |
+          DATE="${{ steps.backup.outputs.date }}"
+          echo "$GPG_PASSPHRASE" | gpg --batch --yes --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 \
+            -o "backup-${DATE}.tar.gz.gpg" \
+            "backup-${DATE}.tar.gz"
+          rm "backup-${DATE}.tar.gz"
+          echo "Encrypted archive: backup-${DATE}.tar.gz.gpg"
+
+      - name: Upload encrypted backup as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hisaabsaathi-backup-${{ steps.backup.outputs.date }}
+          path: backup-${{ steps.backup.outputs.date }}.tar.gz.gpg
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Cleanup sensitive files
+        if: always()
+        run: |
+          rm -f .env
+          rm -rf backups/
+
+      - name: Notify on failure
+        if: failure()
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -n "$SLACK_WEBHOOK" ]; then
+            curl -s -X POST "$SLACK_WEBHOOK" \
+              -H "Content-Type: application/json" \
+              -d "{\"text\":\"❌ HisaabSaathi daily backup FAILED on $(date -u '+%Y-%m-%d %H:%M UTC'). Check GitHub Actions: ${{ github.server_url }}/${{ github.repository }}/actions\"}"
+          fi
+          echo "::error::Daily backup failed — check logs above"

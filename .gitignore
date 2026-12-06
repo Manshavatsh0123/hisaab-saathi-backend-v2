@@ -12,3 +12,26 @@ supabase/.temp/
 # Logs
 *.log
 npm-debug.log*
+srv_out.txt
+srv_err.txt
+test_results.txt
+
+# Build output / coverage
+dist/
+build/
+coverage/
+.cache/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+
+# Database backup exports — NEVER commit these
+backups/
+*.gpg

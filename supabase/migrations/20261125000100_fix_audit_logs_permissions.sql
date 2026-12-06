@@ -1,0 +1,21 @@
+-- ============================================================
+-- HisaabSaathi
+-- Migration: Fix audit_logs permissions
+--
+-- The previous enhancement migration (20261125000000) ran
+-- REVOKE INSERT,UPDATE,DELETE FROM authenticated and anon,
+-- which is correct. However it did not explicitly GRANT
+-- SELECT and INSERT to service_role, which the backend
+-- needs for reads and writes via the PostgREST API
+-- (the service_role key bypasses RLS at the Postgres level
+-- but PostgREST still checks table-level privileges).
+--
+-- This migration grants the minimum required privileges
+-- back to service_role without opening the table to
+-- authenticated or anon users.
+-- ============================================================
+
+-- Backend (service_role) needs SELECT and INSERT.
+-- UPDATE and DELETE are intentionally NOT granted —
+-- audit records must be append-only.
+GRANT SELECT, INSERT ON public.audit_logs TO service_role;

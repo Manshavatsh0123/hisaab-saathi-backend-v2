@@ -2,8 +2,11 @@ const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
 const morgan = require("morgan");
+const compression = require("compression");
 const cookieParser = require('cookie-parser');
 const supabase = require("./config/supabase");
+const globalHandler = require("./middleware/error.middleware");
+const { apiRateLimit } = require("./middleware/rate-limit.middleware");
 
 const app = express();
 const authRoutes = require("./routes/auth.routes");
@@ -18,6 +21,8 @@ const staffRoutes = require("./routes/staff.routes");
 
 app.use(helmet());
 app.use(cookieParser());
+// Gzip all JSON responses — reduces transfer size 60-80% for typical API payloads.
+app.use(compression());
 
 
 const allowedOrigins = (
@@ -53,6 +58,7 @@ app.use(
       "Content-Type",
       "Authorization",
       "Accept",
+      "Idempotency-Key",
     ],
   })
 );
@@ -64,6 +70,39 @@ app.use(express.urlencoded({ extended: true }));
 if (process.env.NODE_ENV === "development") {
     app.use(morgan("dev"));
 }
+
+// Per-request timing log. Overhead: one hrtime call and one comparison
+// per request. Logs every request slower than 200 ms so slow endpoints
+// are visible in production logs without drowning them.
+app.use((req, res, next) => {
+    const start = process.hrtime.bigint();
+    res.on("finish", () => {
+        const ms = Number(process.hrtime.bigint() - start) / 1e6;
+        if (ms > 200) {
+            // eslint-disable-next-line no-console
+            console.log(
+                `[TIMING] ${req.method} ${req.originalUrl} -> ${res.statusCode} took ${ms.toFixed(0)}ms`
+            );
+        }
+    });
+    next();
+});
+
+// Also log admin API timings regardless of threshold, at info level
+// through the shared logger, so before/after numbers can be measured.
+const timingLogger = require("./utils/logger");
+app.use("/api", (req, res, next) => {
+    const start = process.hrtime.bigint();
+    res.on("finish", () => {
+        const ms = Number(process.hrtime.bigint() - start) / 1e6;
+        if (req.originalUrl.startsWith("/api/admin") || req.originalUrl.startsWith("/api/auth")) {
+            timingLogger.info("TIMING", `${req.method} ${req.originalUrl} ${res.statusCode} ${ms.toFixed(0)}ms`);
+        }
+    });
+    next();
+});
+
+app.use("/api", apiRateLimit);
 
 // Auth routes
 app.use("/api/auth", authRoutes);
@@ -124,5 +163,8 @@ app.get("/api/health/database", async (req, res) => {
         });
     }
 });
+
+// Global error handler – must be last, after all routes.
+app.use(globalHandler);
 
 module.exports = app;
