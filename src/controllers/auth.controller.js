@@ -46,11 +46,15 @@ const INCLUDE_TOKENS_IN_BODY = process.env.INCLUDE_TOKENS_IN_BODY !== "false";
  */
 function setAuthCookies(res, accessToken, refreshToken, expiresIn) {
   const accessMaxAge = (expiresIn || 3600) * 1000;   // seconds -> ms
+  // Cross-site (frontend on Vercel, backend on Render): SameSite=None; Secure
+  // is required so the browser attaches cookies on cross-origin fetches.
+  // In development (localhost) SameSite=Lax works fine without Secure.
+  const sameSite = IS_PROD ? "none" : "lax";
 
   res.cookie("accessToken", accessToken, {
     httpOnly: true,
     secure:   IS_PROD,
-    sameSite: "lax",
+    sameSite,
     path:     "/",
     maxAge:   accessMaxAge,
   });
@@ -58,7 +62,7 @@ function setAuthCookies(res, accessToken, refreshToken, expiresIn) {
   res.cookie("refresh_token", refreshToken, {
     httpOnly: true,
     secure:   IS_PROD,
-    sameSite: "lax",
+    sameSite,
     path:     "/api/auth",
     maxAge:   7 * 24 * 60 * 60 * 1000,   // 7 days
   });
@@ -68,7 +72,8 @@ function setAuthCookies(res, accessToken, refreshToken, expiresIn) {
  * Clear both auth cookies (same options as set, so the browser removes them).
  */
 function clearAuthCookies(res) {
-  const base = { httpOnly: true, secure: IS_PROD, sameSite: "lax" };
+  const sameSite = IS_PROD ? "none" : "lax";
+  const base = { httpOnly: true, secure: IS_PROD, sameSite };
   res.clearCookie("accessToken",   { ...base, path: "/" });
   res.clearCookie("refresh_token", { ...base, path: "/api/auth" });
 }
