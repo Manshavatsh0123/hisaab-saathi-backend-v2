@@ -22,13 +22,14 @@ const validateRequest = require("../middleware/validation.middleware").validateR
 const { loginRateLimit } = require("../middleware/rate-limit.middleware");
 const {
   loginSchema,
+  staffLoginSchema,
   customerLoginSchema,
 } = require("../validators/auth.validator");
 
 const router = express.Router();
 
 router.post("/login",          loginRateLimit, validateRequest(loginSchema), login);
-router.post("/staff/login",    loginRateLimit, validateRequest(loginSchema), staffLogin);
+router.post("/staff/login",    loginRateLimit, validateRequest(staffLoginSchema), staffLogin);
 router.post("/customer/login", loginRateLimit, validateRequest(customerLoginSchema), customerLogin);
 
 // Refresh — no body schema; token is in an HTTP-only cookie
