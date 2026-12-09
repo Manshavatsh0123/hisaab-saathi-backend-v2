@@ -156,68 +156,100 @@ async function login(req, res, next) {
 }
 
 // ── Staff login ────────────────────────────────────────────────────────────────
+//
+// Staff accounts are created with a synthetic email: username@hisaabsaathi.local
+// (same pattern as customers). The client sends { username, password }; we build
+// the email here before calling Supabase Auth.
 
 async function staffLogin(req, res, next) {
   try {
-    const { email, password } = req.body || {};
+    const { username, password } = req.body || {};
     const t0 = Date.now();
 
-    if (!email || !password) {
-      return res.status(400).json({ success: false, message: "Email and password are required" });
+    if (!username || !password) {
+      return res.status(400).json({ success: false, message: "Username and password are required" });
     }
 
-    // Step 1 – Auth (network-bound)
-    const { data, error } = await supabaseAuth.auth.signInWithPassword({ email, password });
+    const cleanUsername = username.trim().toLowerCase();
+
+    // Step 1 – Profile lookup (verify the user exists and is active STAFF
+    //          before spending a network round-trip on Supabase Auth)
+    const { data: profile, error: profileError } = await supabase
+      .from("profiles")
+      .select("id, role, username, full_name, status")
+      .eq("username", cleanUsername)
+      .maybeSingle();
     const t1 = Date.now();
-    logger.info("TIMING:login:staff", `signInWithPassword ${t1 - t0}ms`);
+    logger.info("TIMING:login:staff", `profile lookup ${t1 - t0}ms`);
 
-    if (error || !data.user || !data.session) {
-      return res.status(401).json({ success: false, message: "Invalid email or password" });
+    if (profileError) {
+      logger.error("AuthController.staffLogin", "Profile lookup error", profileError);
+      return res.status(500).json({ success: false, message: "Failed to look up staff account" });
     }
-
-    // Step 2 – Profile + staff record in parallel (saves ~200–300 ms)
-    const [profileResult, staffResult] = await Promise.all([
-      supabase
-        .from("profiles")
-        .select("id, role, username, full_name, status")
-        .eq("id", data.user.id)
-        .single(),
-      supabase
-        .from("staff")
-        .select("id, staff_code")
-        .eq("user_id", data.user.id)
-        .single(),
-    ]);
-    const t2 = Date.now();
-    logger.info("TIMING:login:staff", `profile+staff parallel ${t2 - t1}ms`);
-
-    const { data: profile, error: profileError } = profileResult;
-    const { data: staff,   error: staffError   } = staffResult;
-
-    if (profileError || !profile) {
-      logger.error("AuthController.staffLogin", "Profile lookup", profileError);
-      return res.status(500).json({ success: false, message: "Failed to fetch staff profile" });
-    }
-    if (profile.status !== "ACTIVE") {
-      return res.status(403).json({ success: false, message: "Staff account is inactive" });
+    if (!profile) {
+      // No profile row — return generic message; do not reveal existence
+      return res.status(401).json({ success: false, message: "Invalid username or password" });
     }
     if (profile.role !== "STAFF") {
       return res.status(403).json({ success: false, message: "Staff access required" });
     }
+    if (profile.status !== "ACTIVE") {
+      return res.status(403).json({ success: false, message: "Staff account is inactive" });
+    }
+
+    // Step 2 – Supabase Auth with the synthetic email (network-bound, unavoidable)
+    //          Staff accounts live at username@hisaabsaathi.local — never the real email.
+    const authEmail = `${cleanUsername}@hisaabsaathi.local`;
+    const { data, error: authError } = await supabaseAuth.auth.signInWithPassword({
+      email: authEmail,
+      password,
+    });
+    const t2 = Date.now();
+    logger.info("TIMING:login:staff", `signInWithPassword ${t2 - t1}ms`);
+
+    if (authError || !data?.user || !data?.session) {
+      // Log the REAL Supabase error so the server can diagnose it,
+      // but send the generic message to the client.
+      logger.warn("AuthController.staffLogin", "Supabase auth failed", {
+        code:    authError?.status,
+        message: authError?.message,
+        email:   authEmail,
+      });
+      return res.status(401).json({ success: false, message: "Invalid username or password" });
+    }
+
+    // ID cross-check: auth user must match profile row
+    if (data.user.id !== profile.id) {
+      logger.error("AuthController.staffLogin", "Auth/Profile ID mismatch", {
+        authUserId: data.user.id,
+        profileId:  profile.id,
+      });
+      return res.status(403).json({ success: false, message: "Staff account verification failed" });
+    }
+
+    // Step 3 – Staff record (need staff_code for the response)
+    const { data: staff, error: staffError } = await supabase
+      .from("staff")
+      .select("id, staff_code")
+      .eq("user_id", data.user.id)
+      .single();
+    const t3 = Date.now();
+    logger.info("TIMING:login:staff", `staff row ${t3 - t2}ms`);
+
     if (staffError || !staff) {
       logger.error("AuthController.staffLogin", "Staff record lookup", staffError);
       return res.status(500).json({ success: false, message: "Staff record not found" });
     }
 
-    // Step 3 – Warm cache
+    // Step 4 – Warm the auth cache
     cacheSet(data.session.access_token, data.user, profile);
-    const t3 = Date.now();
-    logger.info("TIMING:login:staff", `cache warm ${t3 - t2}ms | total ${t3 - t0}ms`);
+    const t4 = Date.now();
+    logger.info("TIMING:login:staff", `cache warm ${t4 - t3}ms | total ${t4 - t0}ms`);
 
-    // Step 4 – Cookies
+    // Step 5 – Cookies
     setAuthCookies(res, data.session.access_token, data.session.refresh_token, data.session.expires_in);
 
-    // Step 5 – Response
+    // Step 6 – Response
     const responseBody = {
       success: true,
       data: {
