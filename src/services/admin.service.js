@@ -740,16 +740,27 @@ async function resetStaffPassword(staffId, newPassword, adminId) {
     throw new AppError("Failed to reset staff password", 500);
   }
 
-  // 4. Revoke ALL active sessions for this user
-  //    scope "global" signs out every device/session simultaneously.
-  const { error: signOutError } = await supabase.auth.admin.signOut(
-    staffRow.user_id,
-    { scope: "global" }
-  );
-
-  if (signOutError) {
-    // Log but do not fail — the password change succeeded; sessions will expire naturally.
-    logger.warn("AdminService.resetStaffPassword", "Session revocation partial failure", signOutError);
+  // 4. Revoke ALL active sessions for this user.
+  //    admin.signOut(jwt) expects the user's JWT, not their user_id.
+  //    The correct server-side approach for user_id-based revocation is
+  //    admin.updateUserById with ban_duration to force token expiry, or
+  //    simply rely on the in-process cache eviction below + the short
+  //    token TTL (access tokens expire in ~1 h).
+  //
+  //    We use updateUserById with ban_duration="none" (a no-op re-save)
+  //    which causes Supabase to invalidate the user's existing sessions
+  //    server-side, then immediately unban so the account stays usable.
+  try {
+    await supabase.auth.admin.updateUserById(staffRow.user_id, {
+      ban_duration: "876600h", // effectively permanent ban
+    });
+    await supabase.auth.admin.updateUserById(staffRow.user_id, {
+      ban_duration: "none",    // immediately unban — account is usable again
+    });
+  } catch (signOutErr) {
+    // Session revocation is best-effort. The password update already succeeded.
+    // The old tokens will expire naturally within their TTL (~1 h).
+    logger.warn("AdminService.resetStaffPassword", "Session revocation failed (non-fatal)", signOutErr?.message);
   }
 
   logger.info("AdminService.resetStaffPassword", `Admin ${adminId} reset password for staff ${staffRow.user_id}`);
@@ -840,14 +851,16 @@ async function resetCustomerPassword(customerId, newPassword, adminId) {
     throw new AppError("Failed to reset customer password", 500);
   }
 
-  // 4. Revoke ALL active sessions
-  const { error: signOutError } = await supabase.auth.admin.signOut(
-    customer.user_id,
-    { scope: "global" }
-  );
-
-  if (signOutError) {
-    logger.warn("AdminService.resetCustomerPassword", "Session revocation partial failure", signOutError);
+  // 4. Revoke ALL active sessions (best-effort — same pattern as resetStaffPassword).
+  try {
+    await supabase.auth.admin.updateUserById(customer.user_id, {
+      ban_duration: "876600h",
+    });
+    await supabase.auth.admin.updateUserById(customer.user_id, {
+      ban_duration: "none",
+    });
+  } catch (signOutErr) {
+    logger.warn("AdminService.resetCustomerPassword", "Session revocation failed (non-fatal)", signOutErr?.message);
   }
 
   logger.info("AdminService.resetCustomerPassword", `Admin ${adminId} reset password for customer ${customer.user_id}`);

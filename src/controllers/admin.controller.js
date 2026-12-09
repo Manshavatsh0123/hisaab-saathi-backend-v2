@@ -158,7 +158,7 @@ async function resetStaffPassword(req, res, next) {
       req.user.id
     );
     return new AppSuccess(res, {
-      message: "Staff password reset successfully. All existing sessions have been revoked.",
+      message: "Staff password reset successfully. Existing sessions will expire within 1 hour.",
       data:    result,
     });
   } catch (err) {
@@ -176,7 +176,7 @@ async function resetCustomerPassword(req, res, next) {
       req.user.id
     );
     return new AppSuccess(res, {
-      message: "Customer password reset successfully. All existing sessions have been revoked.",
+      message: "Customer password reset successfully. Existing sessions will expire within 1 hour.",
       data:    result,
     });
   } catch (err) {
