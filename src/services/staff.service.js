@@ -254,29 +254,96 @@ async function getStaffCustomerDetails(customerId) {
  * @param {string} idempotencyKey  req.headers['idempotency-key']
  * @returns {{ payment, notificationCreated, duplicate }}
  */
+// ─── _handleDuplicate (private) ───────────────────────────────────────────────
+/**
+ * Called on every duplicate-key hit (pre-flight SELECT or ON CONFLICT race).
+ *
+ * Checks ownership and payload before returning any data.
+ * Never logs amounts, names or the idempotency key value.
+ *
+ * Payload comparison rules:
+ *   - customer_id, account_id, payment_date: string equality
+ *   - amount: compared as 2-decimal strings (e.g. "500.00") to avoid
+ *     float equality hazards. toFixed(2) on both sides.
+ *
+ * Returns the duplicate result object on exact match.
+ * Throws AppError 409 on ownership mismatch or payload mismatch.
+ *
+ * @param {object} existing  - row from payments table
+ * @param {object} ctx       - { staffUserId, customer_id, account_id,
+ *                              numericAmount, payment_date, customer, account }
+ * customer and account may be null in the race path; in that case the
+ * duplicate response omits enriched fields gracefully.
+ */
+function _handleDuplicate(existing, ctx) {
+  const { staffUserId, customer_id, account_id, numericAmount, payment_date, customer, account } = ctx;
+
+  // Ownership check — different staff member: 409, no payment data exposed.
+  if (existing.created_by !== staffUserId) {
+    throw new AppError("Idempotency-Key already used", 409);
+  }
+
+  // Payload check — same staff, different payload: 409.
+  const amountMatch =
+    Number(existing.amount).toFixed(2) === Number(numericAmount).toFixed(2);
+  const payloadMatches =
+    existing.customer_id  === customer_id  &&
+    existing.account_id   === account_id   &&
+    amountMatch                            &&
+    String(existing.payment_date).slice(0, 10) === String(payment_date).slice(0, 10);
+
+  if (!payloadMatches) {
+    throw new AppError(
+      "Idempotency-Key was already used with a different payment. Use a new key.",
+      409,
+    );
+  }
+
+  // Same staff, same payload — return the enriched duplicate response (P5 fix).
+  // customer and account come from the pre-flight SELECT already in scope.
+  // In the rare race path they may be null; use graceful fallback.
+  return {
+    payment: {
+      id:             existing.id,
+      customer_id:    existing.customer_id,
+      customer_name:  customer  ? customer.full_name    : null,
+      customer_code:  customer  ? customer.customer_code : null,
+      account_id:     existing.account_id,
+      account_number: account   ? account.account_number : null,
+      scheme:         account   ? account.scheme         : null,
+      amount:         existing.amount,
+      payment_date:   String(existing.payment_date).slice(0, 10),
+      status:         existing.status,
+      submitted_by:   existing.created_by,
+    },
+    notificationCreated: false,  // never on a duplicate
+    duplicate: true,
+  };
+}
+
 async function submitStaffCollection(fields, staffUserId, idempotencyKey) {
   const { customer_id, account_id, amount, payment_date, reference_number, notes } = fields;
 
-  // Joi already validated these; double-check in service for defence-in-depth
+  // ── Key validation BEFORE any database call ───────────────────────────────
+  const cleanKey = idempotencyKey ? String(idempotencyKey).trim() : "";
+  if (!cleanKey) {
+    throw new AppError("Idempotency-Key header is required", 400);
+  }
+  if (!UUID_RE.test(cleanKey)) {
+    throw new AppError("Idempotency-Key must be a valid UUID", 400);
+  }
+
+  // ── Body validation (Joi already ran; service double-checks) ─────────────
   const numericAmount = Number(amount);
   if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
     throw new AppError("Amount must be greater than 0", 400);
   }
-
   if (!payment_date || Number.isNaN(new Date(payment_date).getTime())) {
     throw new AppError("Invalid payment date", 400);
   }
 
-  // Idempotency-Key must be present and a UUID before anything else runs.
-  if (!idempotencyKey) {
-    throw new AppError("Idempotency-Key header is required", 400);
-  }
-  if (!UUID_RE.test(idempotencyKey)) {
-    throw new AppError("Idempotency-Key must be a valid UUID", 400);
-  }
-
-  // The four pre-flight checks are independent — run them in parallel and
-  // verify in the original order so error precedence is unchanged.
+  // ── Parallel pre-flight: customer, account, staff profile, existing key ───
+  // All four are independent reads; errors are checked in original order.
   const [custRes, accRes, staffRes, idemRes] = await Promise.all([
     supabase
       .from("customers")
@@ -287,7 +354,7 @@ async function submitStaffCollection(fields, staffUserId, idempotencyKey) {
       .from("customer_accounts")
       .select("id, customer_id, account_number, scheme, account_name, collection_amount, frequency, status")
       .eq("id", account_id)
-      .eq("customer_id", customer_id)   // ownership check — cannot collect on another customer's account
+      .eq("customer_id", customer_id)
       .single(),
     supabase
       .from("profiles")
@@ -296,55 +363,47 @@ async function submitStaffCollection(fields, staffUserId, idempotencyKey) {
       .eq("role", "STAFF")
       .eq("status", "ACTIVE")
       .single(),
-    idempotencyKey && UUID_RE.test(idempotencyKey)
-      ? supabase
-          .from("payments")
-          .select("*")
-          .eq("idempotency_key", idempotencyKey)
-          .maybeSingle()
-      : Promise.resolve({ data: null, error: null }),
+    supabase
+      .from("payments")
+      .select("id, customer_id, account_id, amount, payment_date, status, created_by")
+      .eq("idempotency_key", cleanKey)
+      .maybeSingle(),
   ]);
 
-  const { data: customer, error: customerError } = custRes;
-  const { data: account, error: accountError } = accRes;
-  const { data: staffProfile, error: staffProfileError } = staffRes;
+  const { data: customer,      error: customerError      } = custRes;
+  const { data: account,       error: accountError       } = accRes;
+  const { data: staffProfile,  error: staffProfileError  } = staffRes;
   const { data: existingPayment, error: idempotencyError } = idemRes;
 
+  // Validate customer and account first (original error precedence).
   if (customerError || !customer) throw new AppError("Customer not found", 404);
-  if (customer.status !== "ACTIVE")  throw new AppError("Customer is inactive", 400);
+  if (customer.status !== "ACTIVE") throw new AppError("Customer is inactive", 400);
 
   if (accountError || !account) throw new AppError("Account not found for this customer", 404);
-  if (account.status !== "ACTIVE")   throw new AppError("Account is inactive", 400);
+  if (account.status !== "ACTIVE") throw new AppError("Account is inactive", 400);
 
-  // Confirm staff profile is active (extra guard: revoked staff cannot submit)
   if (staffProfileError || !staffProfile) {
     throw new AppError("Active staff profile not found", 403);
   }
 
   if (idempotencyError) {
-    logger.error("StaffService.submitStaffCollection", "Idempotency check", idempotencyError);
+    logger.error("StaffService.submitStaffCollection", "Idempotency pre-flight failed");
     throw new AppError("Failed to verify payment request", 500);
   }
 
+  // ── Pre-flight duplicate hit ───────────────────────────────────────────────
+  // Ownership + payload check before returning any data (P3, P4 fix).
   if (existingPayment) {
-    return {
-      payment: {
-        id:             existingPayment.id,
-        customer_id:    existingPayment.customer_id,
-        account_id:     existingPayment.account_id,
-        amount:         existingPayment.amount,
-        payment_date:   existingPayment.payment_date,
-        status:         existingPayment.status,
-        submitted_by:   existingPayment.created_by,
-      },
-      notificationCreated: false,
-      duplicate: true,
-    };
+    return _handleDuplicate(existingPayment, {
+      staffUserId, customer_id, account_id, numericAmount, payment_date,
+      customer, account,
+    });
   }
 
-  // Submit via Supabase RPC — creates PENDING payment atomically with reference_number + notes.
-  // The RPC accepts p_reference_number and p_notes as DEFAULT NULL params,
-  // so passing them here eliminates the previous two-step partial-failure window.
+  // ── Atomic insert via RPC ─────────────────────────────────────────────────
+  // p_idempotency_key is written in the SAME INSERT row.
+  // ON CONFLICT DO NOTHING inside the RPC means the losing concurrent
+  // request gets NULL back — no orphan row is created (P1, P2 fix).
   const { data: paymentId, error: paymentError } = await supabase.rpc("submit_payment", {
     p_customer_id:      customer_id,
     p_account_id:       account_id,
@@ -353,64 +412,39 @@ async function submitStaffCollection(fields, staffUserId, idempotencyKey) {
     p_created_by:       staffUserId,
     p_reference_number: reference_number ? reference_number.trim() : null,
     p_notes:            notes ? notes.trim() : null,
+    p_idempotency_key:  cleanKey,
   });
 
   if (paymentError) {
-    logger.error("StaffService.submitStaffCollection", "RPC", paymentError);
-    throw new AppError(paymentError.message || "Failed to submit collection", 400);
+    // Never log the error message — it may contain field values.
+    logger.error("StaffService.submitStaffCollection", "RPC failed");
+    throw new AppError("Failed to submit collection", 500);
   }
 
-  // New PENDING payment affects the dashboard summary — drop the cache.
+  // ── ON CONFLICT fired: another concurrent request won the race ───────────
+  // paymentId is NULL when DO NOTHING suppressed the INSERT.
+  // Fetch the winning row and run the same ownership+payload check.
+  if (paymentId == null) {
+    const { data: raceWinner, error: raceErr } = await supabase
+      .from("payments")
+      .select("id, customer_id, account_id, amount, payment_date, status, created_by")
+      .eq("idempotency_key", cleanKey)
+      .maybeSingle();
+
+    if (raceErr || !raceWinner) {
+      logger.error("StaffService.submitStaffCollection", "Race winner lookup failed");
+      throw new AppError("Failed to submit collection", 500);
+    }
+
+    return _handleDuplicate(raceWinner, {
+      staffUserId, customer_id, account_id, numericAmount, payment_date,
+      customer, account,
+    });
+  }
+
+  // ── New payment inserted — no separate key UPDATE needed ──────────────────
   invalidateSummaryCache();
   invalidateCustomerSummaryCache(customer_id);
-
-  // Persist the idempotency key and fetch the admin notification list in
-  // parallel — both are independent of each other.
-  // On a true concurrent race, the second UPDATE will fail with a 23505 unique violation;
-  // we catch that and return the first successfully-keyed row.
-  const [keyUpdateRes, adminsRes] = await Promise.all([
-    supabase
-      .from("payments")
-      .update({ idempotency_key: idempotencyKey })
-      .eq("id", paymentId)
-      .is("idempotency_key", null), // only update if not yet set (idempotent update)
-    supabase
-      .from("profiles")
-      .select("id")
-      .eq("role", "ADMIN")
-      .eq("status", "ACTIVE"),
-  ]);
-
-  const { error: keyError } = keyUpdateRes;
-  const { data: admins, error: adminsError } = adminsRes;
-
-  if (keyError) {
-    if (keyError.code === "23505") {
-      // Another concurrent request won the race; return that payment
-      const { data: raceDuplicate } = await supabase
-        .from("payments")
-        .select("*")
-        .eq("idempotency_key", idempotencyKey)
-        .maybeSingle();
-      if (raceDuplicate) {
-        return {
-          payment: {
-            id:           raceDuplicate.id,
-            customer_id:  raceDuplicate.customer_id,
-            account_id:   raceDuplicate.account_id,
-            amount:       raceDuplicate.amount,
-            payment_date: raceDuplicate.payment_date,
-            status:       raceDuplicate.status,
-            submitted_by: raceDuplicate.created_by,
-          },
-          notificationCreated: false,
-          duplicate: true,
-        };
-      }
-    }
-    // Key update failed non-fatally — log and continue; payment exists and is valid
-    logger.warn("StaffService.submitStaffCollection", "Idempotency key update", keyError);
-  }
 
   const paymentSummary = {
     id:             paymentId,
@@ -426,24 +460,32 @@ async function submitStaffCollection(fields, staffUserId, idempotencyKey) {
     submitted_by:   staffUserId,
   };
 
+  // ── Notifications and audit (only on a real new insert) ──────────────────
+  const { data: admins, error: adminsError } = await supabase
+    .from("profiles")
+    .select("id")
+    .eq("role", "ADMIN")
+    .eq("status", "ACTIVE");
+
   if (adminsError) {
-    logger.error("StaffService.submitStaffCollection", "Admin fetch", adminsError);
-    return { payment: paymentSummary, notificationCreated: false };
+    logger.error("StaffService.submitStaffCollection", "Admin fetch failed");
+    return { payment: paymentSummary, notificationCreated: false, duplicate: false };
   }
 
-  const staffName       = staffProfile.full_name || staffProfile.username || "Staff";
+  const staffName = staffProfile.full_name || staffProfile.username || "Staff";
   const notificationRows = (admins || []).map((admin) => ({
     recipient_id: admin.id,
     payment_id:   paymentId,
     type:         "PAYMENT_SUBMITTED",
     title:        "New Collection",
-    message:      `${staffName} submitted ₹${numericAmount} for ${customer.full_name}`,
+    message:      `${staffName} submitted a collection for ${customer.full_name}`,
     is_read:      false,
   }));
 
   let notificationCreated = false;
 
   // Notification insert and audit write are independent — run in parallel.
+  // Notifications run ONLY here (new insert path), never on any duplicate path.
   const [notifRes, submitAudit] = await Promise.all([
     notificationRows.length > 0
       ? supabase.from("notifications").insert(notificationRows)
@@ -455,17 +497,16 @@ async function submitStaffCollection(fields, staffUserId, idempotencyKey) {
       entityType: "payments",
       entityId:   paymentId,
       metadata:   {
-        customer_id: customer_id,
-        account_id:  account_id,
-        amount:      numericAmount,
-        status:      "PENDING",
+        customer_id,
+        account_id,
+        status: "PENDING",
       },
     }),
   ]);
 
   const { error: notifErr } = notifRes;
   if (notifErr) {
-    logger.error("StaffService.submitStaffCollection", "Notification insert", notifErr);
+    logger.error("StaffService.submitStaffCollection", "Notification insert failed");
   } else if (notificationRows.length > 0) {
     notificationCreated = true;
   }

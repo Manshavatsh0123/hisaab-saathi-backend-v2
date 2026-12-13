@@ -10,7 +10,7 @@ function requireRole(...allowedRoles) {
     if (!allowedRoles.includes(req.profile.role)) {
       return res.status(403).json({
         success: false,
-        message: "You do not have permission to access this resource",
+        message: `${allowedRoles.join(" or ")} access required`,
       });
     }
 
